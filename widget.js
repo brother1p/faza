@@ -1,12 +1,16 @@
 // Chernivtsi widget module (API 1)
-// Scriptable: glass Home Screen widget in small and medium sizes. Default outage group: 12.
-// Widget Parameter can override the group with a number from 1 to 12.
-const DEFAULT_GROUP = 12;
+// Scriptable: glass Home Screen widget (small/medium + lock screen). Source: Lvivoblenergo API.
+// Group = Lvivoblenergo queue like "3.1" (1.1 ... 6.2). A number 1-12 also works: 1=1.1, 2=1.2, 3=2.1 ... 12=6.2.
+// Widget Parameter can override the group.
+const DEFAULT_GROUP = "4.2";
 const APP_NAME = "Фаза";
-const CITY_NAME = "Чернівці";
+const CITY_NAME = "Львів";
 const GLASS_STYLE = true;
-const OFFICIAL_URL = "https://oblenergo.cv.ua/shutdowns/";
-const FALLBACK_URL = "https://raw.githubusercontent.com/chaichuk/UA-power-outages-monitor/main/artifacts/chernivtsi.json";
+const OFFICIAL_URL = "https://api.loe.lviv.ua/api/menus?page=1&type=photo-grafic";
+const SITE_URL = "https://poweron.loe.lviv.ua/";
+// If a published schedule has rows for other groups but none for yours: false = treat as "no data" (safe),
+// true = treat as "no outages". Switch to true only if you verified that the site omits groups without outages.
+const MISSING_GROUP_MEANS_ON = false;
 const COLORS = {on: "55D6A0", off: "FF7979", possible: "F5C66B", unknown: "64748B"};
 const LABELS = {on: "Заживлено", off: "Відключення", possible: "Можливо заживлено", unknown: "Немає даних"};
 
@@ -31,73 +35,129 @@ function kyivTimestamp(date, time) {
   return result;
 }
 
-function plain(html) {
-  return html.replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;/g, " ").trim();
-}
-
 function shiftDate(date, days) {
   const value = new Date(`${date}T12:00:00Z`);
   value.setUTCDate(value.getUTCDate() + days);
   return value.toISOString().slice(0, 10);
 }
 
-function parseOfficial(html, group, now, expectedDate = kyivParts(now).date) {
-  const table = html.match(/<div\b[^>]*\bid=["']gsv["'][^>]*>([\s\S]*)/i);
-  if (!table) {
-    if (/class=["'][^"']*wrap_article_v2_emergency\b/i.test(html)) {
-      return {date: expectedDate, emergency: true, source: "official",
-        sourceAt: now, cells: Array(48).fill("unknown")};
-    }
-    throw new Error("Official schedule is unavailable");
+function normalizeGroup(raw) {
+  const text = String(raw === undefined || raw === null ? "" : raw).trim().replace(",", ".");
+  const queue = text.match(/^([1-6])\.([12])$/);
+  if (queue) return `${queue[1]}.${queue[2]}`;
+  if (/^\d{1,2}$/.test(text)) {
+    const n = Number(text);
+    if (n >= 1 && n <= 12) return `${Math.ceil(n / 2)}.${n % 2 ? 1 : 2}`;
   }
-  const dateMatch = table[1].match(/<ul\b[^>]*>\s*<p\b[^>]*>\s*(\d{2})\.(\d{2})\.(\d{4})/i);
-  const updated = html.match(/<[^>]+\bid=["']gsv_a["'][^>]*>([\s\S]*?)<\/div>/i);
-  const sourceTime = updated && plain(updated[1]).match(/\b([01]?\d|2[0-3]):([0-5]\d)\b/);
-  const row = table[1].match(new RegExp(`<div\\b[^>]*\\bid=["']inf${group}["'][^>]*>([\\s\\S]*?)<\\/div>`, "i"));
-  const axis = table[1].match(/<\/ul>\s*<div\b[^>]*>\s*<p\b[^>]*>([\s\S]*?)<\/p>/i);
-  if (!dateMatch || !row || !axis || !sourceTime) throw new Error("Official page format changed");
-  const date = `${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}`;
-  if (date !== expectedDate) throw new Error("Official schedule is not for today/requested date");
-  const hours = [...axis[1].matchAll(/<b\b[^>]*>\s*(\d{1,2})\s*<em\b[^>]*>:00<\/em>\s*<\/b>/gi)]
-    .map(m => Number(m[1]));
-  if (hours.length && hours[hours.length - 1] === 0) hours.pop();
-  if (!hours.length || hours.some((h, i) => h !== hours[0] + i) || hours[hours.length - 1] !== 23) {
-    throw new Error("Unexpected official time axis");
-  }
-  const tokens = [...row[1].matchAll(/<(u|o|s)\b[^>]*>([^<]*)<\/\1>/gi)];
-  if (tokens.length !== hours.length * 2) throw new Error("Incomplete official schedule row");
-  const cells = Array(48).fill("unknown");
-  const tags = {u: "on", o: "off", s: "possible"};
-  const words = {u: "З", o: "В", s: "МЗ"};
-  tokens.forEach((m, i) => {
-    const tag = m[1].toLowerCase();
-    if (plain(m[2]).toUpperCase() !== words[tag]) throw new Error("Unknown official status");
-    cells[hours[0] * 2 + i] = tags[tag];
-  });
-  // The next-day page reports today's publication time, not a timestamp tomorrow.
-  const sourceAt = kyivTimestamp(kyivParts(now).date, `${sourceTime[1].padStart(2, "0")}:${sourceTime[2]}`);
-  if (sourceAt > now + 300000) throw new Error("Official update time is in the future");
-  return {date, cells, emergency: false, source: "official", sourceAt};
+  return null;
 }
 
-function parseFallback(json, group, now) {
-  const sourceAt = Date.parse(json.lastUpdated);
-  if (!Number.isFinite(sourceAt) || now - sourceAt > 2 * 60 * 60 * 1000 || sourceAt > now + 300000) {
-    throw new Error("Community feed is stale");
+const LOE_GROUP_RE = /^(?:Група|Підгрупа|Черга)\s+(\d+\.\d+)\s*[.:]?\s*(.*)$/i;
+const LOE_RANGE_RE = /(\d{1,2}):(\d{2})\s*(?:до|-|–|—)\s*(\d{1,2}):(\d{2})/g;
+const LOE_AS_OF_RE = /станом на\s*(\d{1,2}):(\d{2})\s*(\d{1,2})\.(\d{1,2})\.(\d{4})/i;
+const LOE_DATE_RE = /(\d{1,2})\.(\d{1,2})\.(\d{4})/;
+const LOE_POWER_ON_RE = /(?:Електроенергія|Світло)\s+є/i;
+
+function loeLines(raw) {
+  return raw
+    .replace(/<\s*(?:br|\/p|\/div|\/li|\/tr|\/h[1-6])\b[^>]*>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;|&#160;/g, " ").replace(/&lt;/g, "<").replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, "&")
+    .split("\n").map(line => line.replace(/[\s\u00a0]+/g, " ").trim()).filter(Boolean);
+}
+
+function loeIsoDate(d, m, y) {
+  const iso = `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const check = new Date(`${iso}T12:00:00Z`);
+  return Number.isFinite(check.getTime()) && check.toISOString().slice(0, 10) === iso ? iso : null;
+}
+
+function loeItems(payload) {
+  let menus = null;
+  if (Array.isArray(payload)) menus = payload;
+  else if (payload && typeof payload === "object") {
+    menus = payload["hydra:member"] || payload.member || (Array.isArray(payload.menuItems) ? [payload] : null);
   }
-  const date = kyivParts(now).date;
-  const days = Object.entries(json.fact && json.fact.data || {})
-    .filter(([ts]) => /^\d+$/.test(ts) && kyivParts(Number(ts) * 1000).date === date);
-  if (days.length !== 1) throw new Error("Community schedule is not for today");
-  const hours = days[0][1][`GPV${group}`];
-  if (!hours || Object.keys(hours).length !== 24) throw new Error("Incomplete community schedule");
-  const map = {yes: ["on", "on"], no: ["off", "off"], first: ["off", "on"], second: ["on", "off"]};
-  const cells = [];
-  for (let h = 1; h <= 24; h++) {
-    if (!Object.prototype.hasOwnProperty.call(map, hours[h])) throw new Error("Unknown community status");
-    cells.push(...map[hours[h]]);
+  if (!Array.isArray(menus)) throw new Error("Unexpected Lvivoblenergo response");
+  const items = [];
+  for (const menu of menus) {
+    if (!menu || typeof menu !== "object" || (menu.type && menu.type !== "photo-grafic")) continue;
+    if (Array.isArray(menu.menuItems)) items.push(...menu.menuItems.filter(i => i && typeof i === "object" && !i.parent));
   }
-  return {date, cells, emergency: false, source: "community", sourceAt};
+  if (!items.length) throw new Error("No schedule blocks in Lvivoblenergo response");
+  return items;
+}
+
+// One API block (Today / Tomorrow) -> {date, asOf, groups: {"3.1": "text"}, notes: []}
+function loeParseItem(item, todayDate) {
+  const raw = item.rawHtml || item.rawMobileHtml || "";
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  let date = null, asOf = null;
+  const groups = {}, notes = [];
+  for (const line of loeLines(raw)) {
+    const stamp = line.match(LOE_AS_OF_RE);
+    if (stamp) {
+      const day = loeIsoDate(stamp[3], stamp[4], stamp[5]);
+      if (day) asOf = kyivTimestamp(day, `${stamp[1].padStart(2, "0")}:${stamp[2]}`);
+      continue;
+    }
+    const row = line.match(LOE_GROUP_RE);
+    if (row) { groups[row[1]] = row[2].trim(); continue; }
+    if (!date) {
+      const found = line.match(LOE_DATE_RE);
+      if (found) date = loeIsoDate(found[1], found[2], found[3]);
+    }
+    if (!/^Графік\s+погодинних\s+(?:відключень|вимкнень)/i.test(line)) notes.push(line);
+  }
+  const name = String(item.name || "").trim().toLowerCase();
+  if (!Object.keys(groups).length && (!notes.length || !["today", "tomorrow"].includes(name))) return null;
+  if (!date) {
+    if (name === "today") date = todayDate;
+    else if (name === "tomorrow") date = shiftDate(todayDate, 1);
+    else return null;
+  }
+  return {date, asOf, groups, notes};
+}
+
+function loeMarkOutage(cells, from, to) {
+  let end = to;
+  if (end <= from) end += 1440; // "до 00:00" / past midnight
+  const first = Math.floor(from / 30), last = Math.ceil(end / 30);
+  for (let i = first; i < last; i++) cells[i % 48] = "off";
+}
+
+function parseLoe(payload, group, now, expectedDate = kyivParts(now).date) {
+  const todayDate = kyivParts(now).date;
+  let info = null;
+  for (const item of loeItems(payload)) {
+    const parsed = loeParseItem(item, todayDate);
+    if (!parsed || parsed.date !== expectedDate) continue;
+    if (!info || (parsed.asOf || 0) > (info.asOf || 0)) info = parsed;
+  }
+  if (!info) throw new Error("Official schedule is not for today/requested date");
+  const sourceAt = Math.min(info.asOf || now, now);
+  if (!Object.keys(info.groups).length) {
+    if (/аварій/i.test(info.notes.join(" "))) {
+      return {date: expectedDate, emergency: true, source: "official", sourceAt, cells: Array(48).fill("unknown")};
+    }
+    throw new Error("Official schedule has no group rows");
+  }
+  const cells = Array(48).fill("on");
+  if (!Object.prototype.hasOwnProperty.call(info.groups, group)) {
+    if (!MISSING_GROUP_MEANS_ON) throw new Error(`No row for group ${group} in the official schedule`);
+    return {date: expectedDate, emergency: false, source: "official", sourceAt, cells};
+  }
+  const text = info.groups[group];
+  const ranges = [...text.matchAll(LOE_RANGE_RE)];
+  if (ranges.length) {
+    for (const [, h1, m1, h2, m2] of ranges) {
+      loeMarkOutage(cells, Number(h1) * 60 + Number(m1), Number(h2) * 60 + Number(m2));
+    }
+  } else if (!LOE_POWER_ON_RE.test(text)) {
+    throw new Error("Unknown official group status");
+  }
+  return {date: expectedDate, emergency: false, source: "official", sourceAt, cells};
 }
 
 function validCache(data, group, now) {
@@ -125,10 +185,10 @@ function clock(slot) {
   return `${String(Math.floor(slot / 2)).padStart(2, "0")}:${slot % 2 ? "30" : "00"}`;
 }
 
-async function download(url) {
+async function download(url, extraHeaders = {}) {
   const request = new Request(url);
   request.timeoutInterval = 8;
-  request.headers = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache"};
+  request.headers = {"User-Agent": "Mozilla/5.0", "Cache-Control": "no-cache", ...extraHeaders};
   const body = await request.loadString();
   if (!request.response || request.response.statusCode !== 200) throw new Error("HTTP request failed");
   return body;
@@ -136,7 +196,7 @@ async function download(url) {
 
 async function getSchedule(group, now) {
   const fm = FileManager.local();
-  const path = fm.joinPath(fm.documentsDirectory(), `chernivtsi-widget-${group}.json`);
+  const path = fm.joinPath(fm.documentsDirectory(), `lviv-widget-${group}.json`);
   let cached = null;
   try {
     if (fm.fileExists(path)) {
@@ -149,53 +209,42 @@ async function getSchedule(group, now) {
       }
     }
   } catch (e) { console.log(`Cache read: ${e.message}`); }
-  let data, mainTomorrow;
   const today = kyivParts(now).date;
-  const [todayPage, tomorrowPage] = await Promise.allSettled([download(OFFICIAL_URL), download(`${OFFICIAL_URL}?next`)]);
+  let payload = null, data = null, tomorrow = null;
   try {
-    if (todayPage.status === "rejected") throw todayPage.reason;
-    data = parseOfficial(todayPage.value, group, now);
-  } catch (e) {
-    console.log(`Official source: ${e.message}`);
-    if (todayPage.status === "fulfilled") {
-      try { mainTomorrow = parseOfficial(todayPage.value, group, now, shiftDate(today, 1)); }
-      catch (_) {} // A malformed or unrelated date must not become tomorrow's schedule.
-    }
-    // A known emergency must never be overwritten by a binary community schedule.
-    if (cached && cached.emergency && cached.date === kyivParts(now).date) {
-      return {...cached, cached: true};
-    }
-    if (mainTomorrow && cached && cached.date === today && cached.source === "official") {
-      data = {...cached, cached:true};
-    } else try { data = parseFallback(JSON.parse(await download(FALLBACK_URL)), group, now); }
-    catch (fallbackError) {
-      console.log(`Community source: ${fallbackError.message}`);
-      data = cached ? {...cached, cached: true} : null;
-    }
+    payload = JSON.parse(await download(OFFICIAL_URL, {
+      "Accept": "application/ld+json, application/json;q=0.9", "Referer": SITE_URL
+    }));
+  } catch (e) { console.log(`Official source: ${e.message}`); }
+  if (payload) {
+    try { data = parseLoe(payload, group, now, today); }
+    catch (e) { console.log(`Official schedule: ${e.message}`); }
+    try {
+      const next = parseLoe(payload, group, now, shiftDate(today, 1));
+      if (!next.emergency) tomorrow = next;
+    } catch (e) { console.log(`Tomorrow schedule: ${e.message}`); }
   }
-  if (mainTomorrow && (!data || data.date !== today)) {
-    // Preserve the published future without inventing today's power status.
-    data = {date:today, source:"official", sourceAt:now, emergency:false, cells:Array(48).fill("unknown")};
+  if (!data) {
+    // A known emergency must not be replaced by older data.
+    if (cached && cached.emergency && cached.date === today) return {...cached, cached: true};
+    data = cached ? {...cached, cached: true} : null;
+    if (tomorrow && (!data || data.date !== today)) {
+      // Preserve the published future without inventing today's power status.
+      data = {date: today, source: "official", sourceAt: now, emergency: false, cells: Array(48).fill("unknown")};
+    }
   }
   if (!data) return null;
   if (!data.cached) data = {...data, group, checkedAt: Date.now()};
   // Replace optional future data on every successful read; never retain a withdrawn schedule.
-  if (!data.emergency && data.date === kyivParts(now).date) {
-    if (mainTomorrow || tomorrowPage.status === "fulfilled") {
+  if (!data.emergency && data.date === today) {
+    if (payload) {
       delete data.tomorrow;
-      let tomorrow = mainTomorrow;
-      if (tomorrowPage.status === "fulfilled") {
-        try {
-          const next = parseOfficial(tomorrowPage.value, group, now, shiftDate(today, 1));
-          if (!tomorrow || next.sourceAt >= tomorrow.sourceAt) tomorrow = next;
-        } catch (e) { console.log(`Tomorrow schedule: ${e.message}`); }
-      }
-      if (tomorrow && !tomorrow.emergency) data.tomorrow = {...tomorrow, checkedAt:Date.now()};
+      if (tomorrow) data.tomorrow = {...tomorrow, checkedAt: Date.now()};
     } else if (cached && cached.date === data.date && cached.tomorrow) {
-      data.tomorrow = {...cached.tomorrow, cached:true};
+      data.tomorrow = {...cached.tomorrow, cached: true};
     }
   }
-  try { if (!data.cached || mainTomorrow || tomorrowPage.status === "fulfilled") fm.writeString(path, JSON.stringify(data)); }
+  try { if (!data.cached || payload) fm.writeString(path, JSON.stringify(data)); }
   catch (e) { console.log(`Cache write: ${e.message}`); }
   return data;
 }
@@ -296,7 +345,7 @@ async function notifyScheduleChange(data, group, now) {
   try {
     const fm = FileManager.local();
     const key = `official-${group}`;
-    const path = fm.joinPath(fm.documentsDirectory(), `chernivtsi-notifications-${key}.json`);
+    const path = fm.joinPath(fm.documentsDirectory(), `lviv-notifications-${key}.json`);
     let previous = {};
     try {
       if (fm.fileExists(path)) {
@@ -339,7 +388,7 @@ async function notifyScheduleChange(data, group, now) {
     if (!fresh) return;
     if (Object.keys(previous).length && changes.length) {
       const notification = new Notification();
-      notification.identifier = `chernivtsi-schedule-${key}`;
+      notification.identifier = `lviv-schedule-${key}`;
       notification.title = `Група ${group} · зміна графіка`;
       notification.body = changes[0];
       notification.sound = "default";
@@ -1101,7 +1150,7 @@ function makeWidget(data, group, now, error = "", settings = {}) {
 
 async function offerNotificationTest() {
   const fm = FileManager.local();
-  const marker = fm.joinPath(fm.documentsDirectory(), "chernivtsi-notification-test-v1.txt");
+  const marker = fm.joinPath(fm.documentsDirectory(), "lviv-notification-test-v1.txt");
   if (fm.fileExists(marker)) return;
   const prompt = new Alert();
   prompt.title = "Сповіщення про зміни графіка";
@@ -1135,15 +1184,15 @@ async function buildWidget(settings = {}) {
     catch (error) { console.log(`Notification setup: ${error.message}`); }
   }
   const rawGroup = args.widgetParameter || (args.queryParameters && args.queryParameters.group) || settings.group || DEFAULT_GROUP;
-  const group = Number(rawGroup);
+  const group = normalizeGroup(rawGroup);
   const now = Date.now();
   let data = null, error = "";
-  if (!Number.isInteger(group) || group < 1 || group > 12) error = "Вкажіть групу від 1 до 12";
+  if (!group) error = "Вкажіть групу, напр. 3.1 (або число 1–12)";
   else {
     try { data = await getSchedule(group, now); }
     catch (e) { console.log(e.message); error = "Не вдалося прочитати дані"; }
   }
-  const widget = makeWidget(data, Number.isInteger(group) ? group : "?", Date.now(), error, settings);
+  const widget = makeWidget(data, group || "?", Date.now(), error, settings);
   widget.refreshAfterDate = new Date(Math.min(widget.refreshAfterDate.getTime(), now + 30 * 60000));
   await notifyScheduleChange(data, group, now);
   return widget;
